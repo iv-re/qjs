@@ -234,8 +234,8 @@ static uint64_t monotonic_now_us(void) {
 }
 
 // Polled by QuickJS every few thousand operations; must not call into Dart.
-static int interrupt_handler(JSRuntime *js_rt, void *opaque) {
-  (void)js_rt;
+static int interrupt_handler(JSContext *ctx, void *opaque) {
+  (void)ctx;
   struct QJSABIRuntime *rt = (struct QJSABIRuntime *)opaque;
   if (qjs_atomic_flag_exchange(&rt->interrupt_requested, 0)) return 1;
   return rt->deadline_us != 0 && monotonic_now_us() >= rt->deadline_us;

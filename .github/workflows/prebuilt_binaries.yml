@@ -215,11 +215,12 @@ jobs:
           draft: false
           prerelease: false
 
-      - name: Commit and push prebuilt_hashes.json
+      - name: Commit and push qjs_hash and prebuilt_hashes.json
         run: |
+          printf '%s' "${{ needs.generate-matrix.outputs.qjs_hash }}" > qjs_hash
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add prebuilt_hashes.json
+          git add qjs_hash prebuilt_hashes.json
           if ! git diff --staged --quiet; then
             git commit -m "chore: update prebuilt_hashes.json for ${{ needs.generate-matrix.outputs.qjs_hash }}"
             git push origin ${{ github.ref_name }}

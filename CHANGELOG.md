@@ -1,3 +1,18 @@
+## 0.3.0
+
+### Breaking changes
+
+- The default `maxStackSize` is 512 KB instead of 1 MB.
+- Out-of-memory errors can no longer be caught by JavaScript code.
+
+### Fixes
+
+- Fixed spurious `Maximum call stack size exceeded` errors, and crashes on deep recursion, after an isolate moves to another thread.
+
+### Other
+
+- Updated QuickJS to 0.18.0.
+
 ## 0.2.3
 
 ### Fixes

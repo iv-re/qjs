@@ -7,7 +7,7 @@ class JSRuntimeConfig {
   /// [memoryLimit] sets the maximum allocated memory in bytes
   /// (0 = unlimited).
   /// [maxStackSize] sets the maximum system stack size in bytes
-  /// (0 = default).
+  /// (0 = default, 512 KB).
   /// [gcThreshold] sets the memory threshold in bytes to trigger GC
   /// (0 = default).
   const JSRuntimeConfig({
@@ -44,7 +44,8 @@ class JSRuntimeConfig {
   /// Maximum heap memory in bytes allocated by the runtime (0 = unlimited).
   final int memoryLimit;
 
-  /// Maximum stack size in bytes allocated for execution (0 = default).
+  /// Maximum stack size in bytes allocated for execution
+  /// (0 = default, 512 KB).
   final int maxStackSize;
 
   /// Memory allocation threshold in bytes before automatic GC runs

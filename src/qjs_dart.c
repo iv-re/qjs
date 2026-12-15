@@ -48,6 +48,40 @@ static pthread_mutex_t g_live_runtimes_lock = PTHREAD_MUTEX_INITIALIZER;
 
 #define MAX_STACK_ARGS 8
 
+// The stack limit when the embedder sets none. The default of QuickJS (1 MB)
+// can exceed the stack of the threads a Dart isolate runs on, so deep
+// recursion would crash the process instead of throwing a RangeError.
+#define QJS_DEFAULT_STACK_SIZE (512 * 1024)
+
+#if defined(_MSC_VER)
+#define QJS_THREAD_LOCAL __declspec(thread)
+#else
+#define QJS_THREAD_LOCAL _Thread_local
+#endif
+
+// Only compared with other values of itself, so any address on the stack does.
+static inline uintptr_t qjs_stack_pointer(void) {
+  char on_stack = 0;
+  char *volatile ptr = &on_stack;
+  return (uintptr_t)ptr;
+}
+
+// QuickJS measures its stack limit from the stack pointer it saw when the
+// runtime was created, but a Dart isolate may move to another thread of its
+// pool between events. On a thread whose stack lies lower every call looks
+// like a stack overflow; on one whose stack lies higher the limit no longer
+// guards anything. So every entry from Dart measures the limit again.
+//
+// Per thread: the number of calls from C into Dart now running, and the stack
+// pointer of the outermost entry from Dart. A call from Dart made inside a
+// callback (to this runtime or another) keeps the limit of the outermost
+// entry, so the JS it runs cannot use more stack than the outermost could.
+static QJS_THREAD_LOCAL int g_callout_depth;
+static QJS_THREAD_LOCAL uintptr_t g_entry_sp;
+
+static inline void callout_begin(void) { g_callout_depth++; }
+static inline void callout_end(void) { g_callout_depth--; }
+
 typedef union QJSValueOrAtom {
   JSValue val;
   JSAtom atom;
@@ -129,9 +163,22 @@ struct QJSABIRuntime {
   struct QJSABIRuntime *live_next;
   void *temp_string_buf;
   JSAtom native_state_atom;
+  // The stack the JS of one entry from Dart may use, in bytes.
+  size_t max_stack_size;
   bool microtask_queue;
   bool is_released;
 };
+
+// Called first by every entry from Dart that may run JS or free JS values.
+static void qjs_enter(struct QJSABIRuntime *rt) {
+  if (!rt || !rt->rt) return;
+  uintptr_t sp = qjs_stack_pointer();
+  if (g_callout_depth == 0) g_entry_sp = sp;
+  size_t used = g_entry_sp > sp ? g_entry_sp - sp : 0;
+  JS_UpdateStackTop(rt->rt);
+  // A size of 0 would mean no limit; 1 makes the next call throw instead.
+  JS_SetMaxStackSize(rt->rt, used < rt->max_stack_size ? rt->max_stack_size - used : 1);
+}
 
 // Runs pending jobs unless the embedder drains them itself. Returns -1 with
 // a pending exception if a job fails (e.g. it was interrupted); the remaining
@@ -560,7 +607,9 @@ static JSValue host_object_get_property(
       .pointer = (struct QJSABIManagedPointer *)create_managed_atom(bridge->rt, JS_DupAtom(bridge->rt->ctx, atom))
     };
     if (!propNameId.pointer) return JS_ThrowOutOfMemory(ctx);
+    callout_begin();
     struct QJSABIValueOrError res = bridge->get_cb(bridge->user_data, bridge->rt, propNameId);
+    callout_end();
     qjs_pointer_release(propNameId.pointer);
     if (res.value.kind == QJSABIValueKindError) {
       raise_abi_error(bridge->rt, ctx, res.value.data.error);
@@ -592,7 +641,9 @@ static int host_object_set_property(
       return -1;
     }
     struct QJSABIValue abiVal = to_qjs_abi_value(bridge->rt, JS_DupValue(bridge->rt->ctx, value));
+    callout_begin();
     struct QJSABIVoidOrError res = bridge->set_cb(bridge->user_data, bridge->rt, propNameId, &abiVal);
+    callout_end();
     qjs_pointer_release(propNameId.pointer);
     release_value(&abiVal);
     if (is_error_ptr(res.void_or_error)) {
@@ -616,7 +667,9 @@ static int host_object_has_own_key(JSContext *ctx, QJSHostObjectBridge *bridge, 
       JS_ThrowOutOfMemory(ctx);
       return -1;
     }
+    callout_begin();
     struct QJSABIBoolOrError res = bridge->has_cb(bridge->user_data, bridge->rt, name);
+    callout_end();
     qjs_pointer_release(name.pointer);
     if (is_error_ptr(res.bool_or_error)) {
       raise_abi_error(bridge->rt, ctx, (int)get_error_from_ptr(res.bool_or_error));
@@ -625,7 +678,9 @@ static int host_object_has_own_key(JSContext *ctx, QJSHostObjectBridge *bridge, 
     return (res.bool_or_error >> 2) != 0;
   }
   if (!bridge->get_own_keys_cb) return 0;
+  callout_begin();
   struct QJSABIPropNameIDListPtrOrError keysRes = bridge->get_own_keys_cb(bridge->user_data, bridge->rt);
+  callout_end();
   if (is_error_ptr(keysRes.ptr_or_error)) {
     raise_abi_error(bridge->rt, ctx, (int)get_error_from_ptr(keysRes.ptr_or_error));
     return -1;
@@ -676,7 +731,9 @@ static int host_object_get_own_property_names(
 ) {
   QJSHostObjectBridge *bridge = (QJSHostObjectBridge *)get_opaque_safe(obj);
   if (bridge && bridge->get_own_keys_cb) {
+    callout_begin();
     struct QJSABIPropNameIDListPtrOrError keysRes = bridge->get_own_keys_cb(bridge->user_data, bridge->rt);
+    callout_end();
     if (is_error_ptr(keysRes.ptr_or_error)) {
       raise_abi_error(bridge->rt, ctx, (int)get_error_from_ptr(keysRes.ptr_or_error));
       *ptab = NULL;
@@ -776,7 +833,9 @@ static JSValue host_function_call(
     args[i] = to_qjs_abi_value(b->rt, JS_DupValue(b->rt->ctx, argv[i]));
   }
 
+  callout_begin();
   struct QJSABIValueOrError res = b->call_cb(b->user_data, b->rt, &this_arg, args, argc);
+  callout_end();
 
   for (int i = 0; i < argc; i++) release_value(&args[i]);
   if (args != stack_args) free(args);
@@ -856,9 +915,8 @@ struct QJSABIRuntime *qjs_runtime_create(struct QJSABIRuntimeConfig config) {
   if (config.memory_limit > 0) {
     JS_SetMemoryLimit(rt->rt, config.memory_limit);
   }
-  if (config.max_stack_size > 0) {
-    JS_SetMaxStackSize(rt->rt, config.max_stack_size);
-  }
+  rt->max_stack_size = config.max_stack_size > 0 ? config.max_stack_size : QJS_DEFAULT_STACK_SIZE;
+  qjs_enter(rt);
   if (config.gc_threshold > 0) {
     JS_SetGCThreshold(rt->rt, config.gc_threshold);
   }
@@ -923,6 +981,7 @@ void qjs_free(void *ptr) {
 
 void qjs_runtime_release(struct QJSABIRuntime *rt) {
   if (!rt) return;
+  qjs_enter(rt);
   live_runtimes_remove(rt);
 
   // Only detach the lists under the lock. Freeing JS values can run JS
@@ -1027,6 +1086,7 @@ _Static_assert(sizeof(struct QJSABIMemoryUsage) == sizeof(JSMemoryUsage),
                "QJSABIMemoryUsage must mirror JSMemoryUsage");
 
 struct QJSABIMemoryUsage qjs_runtime_get_memory_usage(struct QJSABIRuntime *rt) {
+  qjs_enter(rt);
   JSMemoryUsage usage;
   JS_ComputeMemoryUsage(rt->rt, &usage);
   struct QJSABIMemoryUsage res;
@@ -1071,7 +1131,9 @@ static void promise_rejection_tracker(
   }
   struct QJSABIValue abi_promise = to_qjs_abi_value(rt, JS_DupValue(ctx, promise));
   struct QJSABIValue abi_reason = to_qjs_abi_value(rt, JS_DupValue(ctx, reason));
+  callout_begin();
   rt->rejection_tracker(rt, abi_promise, abi_reason, is_handled);
+  callout_end();
 }
 
 // Once no module is evaluating any more, reports the held back rejections in
@@ -1085,12 +1147,14 @@ static void end_rejection_buffer(struct QJSABIRuntime *rt) {
     QJSRejectionEvent *next = ev->next;
     if (rt->rejection_tracker) {
       // The tracker receives owned references.
+      callout_begin();
       rt->rejection_tracker(
         rt,
         to_qjs_abi_value(rt, ev->promise),
         to_qjs_abi_value(rt, ev->reason),
         ev->is_handled
       );
+      callout_end();
     } else {
       JS_FreeValue(rt->ctx, ev->promise);
       JS_FreeValue(rt->ctx, ev->reason);
@@ -1104,11 +1168,13 @@ void qjs_runtime_set_promise_rejection_tracker(
   struct QJSABIRuntime *rt,
   QJSABIPromiseRejectionTracker tracker
 ) {
+  qjs_enter(rt);
   rt->rejection_tracker = tracker;
   JS_SetHostPromiseRejectionTracker(rt->rt, tracker ? promise_rejection_tracker : NULL, rt);
 }
 
 void qjs_runtime_run_gc(struct QJSABIRuntime *rt) {
+  qjs_enter(rt);
   flush_pending_frees(rt);
   JS_RunGC(rt->rt);
 }
@@ -1122,7 +1188,9 @@ static char *module_normalize(
   void *opaque
 ) {
   struct QJSABIRuntime *rt = (struct QJSABIRuntime *)opaque;
+  callout_begin();
   struct QJSABIValueOrError res = rt->module_resolve(rt, name, base_name);
+  callout_end();
   if (res.value.kind == QJSABIValueKindError) {
     raise_abi_error(rt, ctx, res.value.data.error);
     return NULL;
@@ -1271,7 +1339,9 @@ static JSModuleDef *module_loader(
   int type = module_import_type(ctx, attributes);
   if (type < 0) return NULL;
 
+  callout_begin();
   struct QJSABIValueOrError res = rt->module_load(rt, name, (enum QJSABIImportType)type);
+  callout_end();
   if (res.value.kind == QJSABIValueKindError) {
     raise_abi_error(rt, ctx, res.value.data.error);
     return NULL;
@@ -1304,6 +1374,7 @@ void qjs_runtime_set_module_loader(
   QJSABIModuleResolve resolve,
   QJSABIModuleLoad load
 ) {
+  qjs_enter(rt);
   rt->module_resolve = resolve;
   rt->module_load = load;
   if (resolve && load) {
@@ -1320,6 +1391,7 @@ struct QJSABIValueOrError qjs_runtime_evaluate_module(
   const char *name,
   struct QJSABIValue *out_promise
 ) {
+  qjs_enter(rt);
   memset(out_promise, 0, sizeof(*out_promise));
   out_promise->kind = QJSABIValueKindUndefined;
   struct QJSABIValueOrError res;
@@ -1368,6 +1440,7 @@ enum QJSABIPromiseState qjs_promise_get_state(
   struct QJSABIRuntime *rt,
   struct QJSABIObject promise
 ) {
+  qjs_enter(rt);
   return (enum QJSABIPromiseState)JS_PromiseState(rt->ctx, get_js_value(promise.pointer));
 }
 
@@ -1375,6 +1448,7 @@ struct QJSABIValue qjs_promise_get_result(
   struct QJSABIRuntime *rt,
   struct QJSABIObject promise
 ) {
+  qjs_enter(rt);
   return to_qjs_abi_value(rt, JS_PromiseResult(rt->ctx, get_js_value(promise.pointer)));
 }
 
@@ -1384,6 +1458,7 @@ struct QJSABIVoidOrError qjs_promise_then(
   struct QJSABIFunction on_fulfilled,
   struct QJSABIFunction on_rejected
 ) {
+  qjs_enter(rt);
   struct QJSABIVoidOrError res;
   JSValue derived = JS_PromiseThen(
     rt->ctx,
@@ -1402,6 +1477,7 @@ struct QJSABIVoidOrError qjs_promise_then(
 }
 
 struct QJSABIObject qjs_runtime_get_global_object(struct QJSABIRuntime *rt) {
+  qjs_enter(rt);
   struct QJSABIObject res = {
     .pointer = (struct QJSABIManagedPointer *)create_managed_pointer(rt, JS_GetGlobalObject(rt->ctx))
   };
@@ -1414,6 +1490,7 @@ struct QJSABIValue qjs_evaluate_javascript(
   size_t script_len,
   const char *source_url
 ) {
+  qjs_enter(rt);
   JSValue val = JS_Eval(rt->ctx, (const char *)script, script_len, source_url ? source_url : "<eval>", JS_EVAL_TYPE_GLOBAL);
   return finish_top_level_call(rt, val);
 }
@@ -1424,6 +1501,7 @@ struct QJSABIPreparedJavaScriptOrError qjs_runtime_prepared_javascript_create(
   size_t source_length,
   const char *source_url
 ) {
+  qjs_enter(rt);
   JSValue func_obj = JS_Eval(
     rt->ctx,
     (const char *)utf8_source,
@@ -1463,6 +1541,7 @@ struct QJSABIValueOrError qjs_runtime_prepared_javascript_evaluate(
   struct QJSABIRuntime *rt,
   struct QJSABIPreparedJavaScript *prepared
 ) {
+  qjs_enter(rt);
   if (!prepared) {
     struct QJSABIValueOrError res;
     res.value.kind = QJSABIValueKindError;
@@ -1503,6 +1582,7 @@ void qjs_preparedjavascript_release(struct QJSABIPreparedJavaScript *prepared) {
 }
 
 bool qjs_runtime_drain_microtasks(struct QJSABIRuntime *rt, int max_microtasks_hint) {
+  qjs_enter(rt);
   JSContext *pctx;
   int count = 0;
   while (max_microtasks_hint < 0 || count < max_microtasks_hint) {
@@ -1522,6 +1602,7 @@ struct QJSABIValueOrError qjs_value_create_from_json_utf8(
   const uint8_t *json_bytes,
   size_t length
 ) {
+  qjs_enter(rt);
   return return_val_or_error(rt, JS_ParseJSON(rt->ctx, (const char *)json_bytes, length, "<json>"));
 }
 
@@ -1542,6 +1623,7 @@ uint64_t qjs_value_get_unique_id(struct QJSABIRuntime *rt, struct QJSABIValue va
 }
 
 struct QJSABIValueOrError qjs_object_from_id(struct QJSABIRuntime *rt, uint64_t id) {
+  qjs_enter(rt);
   // NativeFinalizers unlink and free list entries concurrently, so walk the
   // list under the lock. Wrap the result after unlocking: creating a managed
   // pointer takes the same lock.
@@ -1564,6 +1646,7 @@ struct QJSABIValueOrError qjs_object_from_id(struct QJSABIRuntime *rt, uint64_t 
 // Runtime error handling
 
 void qjs_runtime_set_js_error_value(struct QJSABIRuntime *rt, struct QJSABIValue error_value) {
+  qjs_enter(rt);
   if (!JS_IsUndefined(rt->last_js_error)) JS_FreeValue(rt->ctx, rt->last_js_error);
   rt->last_js_error = from_qjs_abi_value(rt, &error_value);
 }
@@ -1574,6 +1657,7 @@ void qjs_runtime_set_native_exception_message(struct QJSABIRuntime *rt, const ch
 }
 
 struct QJSABIValue qjs_runtime_get_and_clear_js_error_value(struct QJSABIRuntime *rt) {
+  qjs_enter(rt);
   JSValue err = rt->last_js_error;
   rt->last_js_error = JS_UNDEFINED;
   return to_qjs_abi_value(rt, err);
@@ -1605,6 +1689,7 @@ struct QJSABIManagedPointer *qjs_managed_pointer_clone(
   struct QJSABIRuntime *rt,
   struct QJSABIManagedPointer *ptr
 ) {
+  qjs_enter(rt);
   if (!ptr) return NULL;
   struct QJSABIManagedPointerImpl *impl = (struct QJSABIManagedPointerImpl *)ptr;
   if (impl->is_atom) {
@@ -1619,6 +1704,7 @@ bool qjs_managed_pointer_strict_equals(
   struct QJSABIManagedPointer *a,
   struct QJSABIManagedPointer *b
 ) {
+  qjs_enter(rt);
   if (a == b) return true;
   if (!a || !b) return false;
   struct QJSABIManagedPointerImpl *implA = (struct QJSABIManagedPointerImpl *)a;
@@ -1632,6 +1718,7 @@ bool qjs_managed_pointer_strict_equals(
 // Objects
 
 struct QJSABIObjectOrError qjs_object_create(struct QJSABIRuntime *rt) {
+  qjs_enter(rt);
   struct QJSABIObjectOrError res = { .ptr_or_error = return_ptr_or_error(rt, JS_NewObject(rt->ctx)) };
   return res;
 }
@@ -1650,6 +1737,7 @@ struct QJSABIValue qjs_object_get_property_from_value(
   struct QJSABIObject obj,
   struct QJSABIValue key
 ) {
+  qjs_enter(rt);
   JSAtom atom = abi_value_to_atom(rt, &key);
   if (atom == JS_ATOM_NULL) return return_js_error_val(rt);
 
@@ -1665,6 +1753,7 @@ struct QJSABIVoidOrError qjs_object_set_property_from_value(
   struct QJSABIValue key,
   struct QJSABIValue value
 ) {
+  qjs_enter(rt);
   JSAtom atom = abi_value_to_atom(rt, &key);
   if (atom == JS_ATOM_NULL) {
     struct QJSABIVoidOrError res = { .void_or_error = return_void_or_error(rt, -1) };
@@ -1682,6 +1771,7 @@ struct QJSABIBoolOrError qjs_object_has_property_from_value(
   struct QJSABIObject obj,
   struct QJSABIValue key
 ) {
+  qjs_enter(rt);
   JSAtom atom = abi_value_to_atom(rt, &key);
   if (atom == JS_ATOM_NULL) {
     struct QJSABIBoolOrError res = { .bool_or_error = return_bool_or_error(rt, -1) };
@@ -1699,6 +1789,7 @@ struct QJSABIValue qjs_object_get_property_from_propnameid(
   struct QJSABIObject obj,
   struct QJSABIPropNameID name
 ) {
+  qjs_enter(rt);
   JSValue res = JS_GetProperty(rt->ctx, get_js_value(obj.pointer), get_js_atom(name.pointer));
   if (JS_IsException(res)) return return_js_error_val(rt);
   return to_qjs_abi_value(rt, res);
@@ -1710,6 +1801,7 @@ struct QJSABIVoidOrError qjs_object_set_property_from_propnameid(
   struct QJSABIPropNameID name,
   struct QJSABIValue value
 ) {
+  qjs_enter(rt);
   int ret = JS_SetProperty(rt->ctx, get_js_value(obj.pointer), get_js_atom(name.pointer), from_qjs_abi_value(rt, &value));
   struct QJSABIVoidOrError res = { .void_or_error = return_void_or_error(rt, ret) };
   return res;
@@ -1720,6 +1812,7 @@ struct QJSABIBoolOrError qjs_object_has_property_from_propnameid(
   struct QJSABIObject obj,
   struct QJSABIPropNameID name
 ) {
+  qjs_enter(rt);
   int ret = JS_HasProperty(rt->ctx, get_js_value(obj.pointer), get_js_atom(name.pointer));
   struct QJSABIBoolOrError res = { .bool_or_error = return_bool_or_error(rt, ret) };
   return res;
@@ -1729,6 +1822,7 @@ struct QJSABIArrayOrError qjs_object_get_property_names(
   struct QJSABIRuntime *rt,
   struct QJSABIObject obj
 ) {
+  qjs_enter(rt);
   JSPropertyEnum *tab;
   uint32_t len;
   int ret = JS_GetOwnPropertyNames(
@@ -1761,6 +1855,7 @@ struct QJSABIArrayOrError qjs_object_get_property_names(
 }
 
 bool qjs_object_is_function(struct QJSABIRuntime *rt, struct QJSABIObject obj) {
+  qjs_enter(rt);
   return JS_IsFunction(rt->ctx, get_js_value(obj.pointer)) != 0;
 }
 
@@ -1770,6 +1865,7 @@ bool qjs_object_is_array(struct QJSABIRuntime *rt, struct QJSABIObject obj) {
 }
 
 bool qjs_object_is_arraybuffer(struct QJSABIRuntime *rt, struct QJSABIObject obj) {
+  qjs_enter(rt);
   size_t size;
   return JS_GetArrayBuffer(rt->ctx, &size, get_js_value(obj.pointer)) != NULL;
 }
@@ -1779,6 +1875,7 @@ struct QJSABIBoolOrError qjs_instance_of(
   struct QJSABIObject obj,
   struct QJSABIFunction ctor
 ) {
+  qjs_enter(rt);
   int ret = JS_IsInstanceOf(rt->ctx, get_js_value(obj.pointer), get_js_value(ctor.pointer));
   struct QJSABIBoolOrError res = { .bool_or_error = return_bool_or_error(rt, ret) };
   return res;
@@ -1795,6 +1892,7 @@ struct QJSABIObjectOrError qjs_object_create_from_host_object(
   QJSABIHostObjectHas has_cb,
   QJSABIHostObjectRelease release_cb
 ) {
+  qjs_enter(rt);
   struct QJSABIObjectOrError res;
   QJSHostObjectBridge *bridge = (QJSHostObjectBridge *)malloc(sizeof(QJSHostObjectBridge));
   if (!bridge) {
@@ -1848,6 +1946,7 @@ struct QJSABIVoidOrError qjs_object_set_native_state(
   void *user_data,
   QJSABINativeStateRelease release_cb
 ) {
+  qjs_enter(rt);
   QJSNativeStateBridge *b = (QJSNativeStateBridge *)malloc(sizeof(QJSNativeStateBridge));
   if (!b) {
     if (release_cb) release_cb(user_data);
@@ -1893,6 +1992,7 @@ struct QJSABIVoidOrError qjs_object_set_native_state(
 }
 
 void *qjs_object_get_native_state_data(struct QJSABIRuntime *rt, struct QJSABIObject obj) {
+  qjs_enter(rt);
   JSValue holder = get_own_native_state_holder(rt, get_js_value(obj.pointer));
   if (JS_IsException(holder)) {
     // Only a Proxy trap can throw here; report "no state" and drop the error.
@@ -1913,6 +2013,7 @@ struct QJSABIValue qjs_function_call(
   struct QJSABIValue *args,
   size_t arg_count
 ) {
+  qjs_enter(rt);
   JSValue this_val = from_qjs_abi_value(rt, &js_this);
   JSValue stack_args[MAX_STACK_ARGS];
   JSValue *js_args = (arg_count <= MAX_STACK_ARGS)
@@ -1943,6 +2044,7 @@ struct QJSABIValue qjs_function_call_as_constructor(
   struct QJSABIValue *args,
   size_t arg_count
 ) {
+  qjs_enter(rt);
   JSValue stack_args[MAX_STACK_ARGS];
   JSValue *js_args = (arg_count <= MAX_STACK_ARGS)
     ? stack_args
@@ -1972,6 +2074,7 @@ struct QJSABIFunctionOrError qjs_function_create_from_host(
   QJSABIHostFunctionCall call_cb,
   QJSABIHostFunctionRelease release_cb
 ) {
+  qjs_enter(rt);
   struct QJSABIFunctionOrError res;
   QJSHostFunctionBridge *b = (QJSHostFunctionBridge *)malloc(sizeof(QJSHostFunctionBridge));
   if (!b) {
@@ -2017,11 +2120,13 @@ struct QJSABIFunctionOrError qjs_function_create_from_host(
 // Strings
 
 struct QJSABIStringOrError qjs_create_string_from_utf8(struct QJSABIRuntime *rt, const char *str) {
+  qjs_enter(rt);
   struct QJSABIStringOrError res = { .ptr_or_error = return_ptr_or_error(rt, JS_NewString(rt->ctx, str)) };
   return res;
 }
 
 char *qjs_string_to_utf8(struct QJSABIRuntime *rt, struct QJSABIString str) {
+  qjs_enter(rt);
   const char *cstr = JS_ToCString(rt->ctx, get_js_value(str.pointer));
   if (!cstr) return NULL;
   char *res = strdup(cstr);
@@ -2047,6 +2152,7 @@ static struct QJSABIStringData get_utf16_string_data(struct QJSABIRuntime *rt, J
 }
 
 struct QJSABIStringData qjs_string_get_data(struct QJSABIRuntime *rt, struct QJSABIString str) {
+  qjs_enter(rt);
   return get_utf16_string_data(rt, get_js_value(str.pointer));
 }
 
@@ -2056,6 +2162,7 @@ struct QJSABIPropNameIDOrError qjs_propnameid_create_from_string(
   struct QJSABIRuntime *rt,
   struct QJSABIString str
 ) {
+  qjs_enter(rt);
   struct QJSABIPropNameIDOrError res;
   JSAtom atom = JS_ValueToAtom(rt->ctx, get_js_value(str.pointer));
   if (atom == JS_ATOM_NULL) {
@@ -2072,6 +2179,7 @@ struct QJSABIPropNameIDOrError qjs_propnameid_create_from_symbol(
   struct QJSABIRuntime *rt,
   struct QJSABISymbol sym
 ) {
+  qjs_enter(rt);
   struct QJSABIPropNameIDOrError res;
   JSAtom atom = JS_ValueToAtom(rt->ctx, get_js_value(sym.pointer));
   if (atom == JS_ATOM_NULL) {
@@ -2085,6 +2193,7 @@ struct QJSABIPropNameIDOrError qjs_propnameid_create_from_symbol(
 }
 
 char *qjs_propnameid_to_utf8(struct QJSABIRuntime *rt, struct QJSABIPropNameID name) {
+  qjs_enter(rt);
   const char *str = JS_AtomToCString(rt->ctx, get_js_atom(name.pointer));
   if (!str) return NULL;
   char *res = strdup(str);
@@ -2093,6 +2202,7 @@ char *qjs_propnameid_to_utf8(struct QJSABIRuntime *rt, struct QJSABIPropNameID n
 }
 
 struct QJSABIPropNameID qjs_propnameid_clone(struct QJSABIRuntime *rt, struct QJSABIPropNameID name) {
+  qjs_enter(rt);
   struct QJSABIPropNameID res = {
     .pointer = (struct QJSABIManagedPointer *)create_managed_atom(rt, JS_DupAtom(rt->ctx, get_js_atom(name.pointer)))
   };
@@ -2112,6 +2222,7 @@ struct QJSABIStringData qjs_propnameid_get_data(
   struct QJSABIRuntime *rt,
   struct QJSABIPropNameID prop
 ) {
+  qjs_enter(rt);
   JSValue str = JS_AtomToString(rt->ctx, get_js_atom(prop.pointer));
   struct QJSABIStringData res = get_utf16_string_data(rt, str);
   JS_FreeValue(rt->ctx, str);
@@ -2159,6 +2270,7 @@ struct QJSABIPropNameIDList *qjs_propnameid_list_create(
 // BigInts
 
 struct QJSABIBigIntOrError qjs_bigint_create_from_int64(struct QJSABIRuntime *rt, int64_t value) {
+  qjs_enter(rt);
   struct QJSABIBigIntOrError res = {
     .ptr_or_error = return_ptr_or_error(rt, JS_NewBigInt64(rt->ctx, value))
   };
@@ -2166,6 +2278,7 @@ struct QJSABIBigIntOrError qjs_bigint_create_from_int64(struct QJSABIRuntime *rt
 }
 
 bool qjs_bigint_is_int64(struct QJSABIRuntime *rt, struct QJSABIBigInt bi) {
+  qjs_enter(rt);
   JSValue val = get_js_value(bi.pointer);
   int64_t v = 0;
   if (JS_ToBigInt64(rt->ctx, &v, val) != 0) return false;
@@ -2176,6 +2289,7 @@ bool qjs_bigint_is_int64(struct QJSABIRuntime *rt, struct QJSABIBigInt bi) {
 }
 
 int64_t qjs_bigint_as_int64(struct QJSABIRuntime *rt, struct QJSABIBigInt bi) {
+  qjs_enter(rt);
   int64_t v = 0;
   JS_ToBigInt64(rt->ctx, &v, get_js_value(bi.pointer));
   return v;
@@ -2184,6 +2298,7 @@ int64_t qjs_bigint_as_int64(struct QJSABIRuntime *rt, struct QJSABIBigInt bi) {
 // Arrays
 
 struct QJSABIArrayOrError qjs_array_create(struct QJSABIRuntime *rt, size_t length) {
+  qjs_enter(rt);
   JSValue arr = JS_NewArray(rt->ctx);
   if (length > 0 && !JS_IsException(arr) &&
       JS_SetPropertyStr(rt->ctx, arr, "length", JS_NewInt64(rt->ctx, (int64_t)length)) < 0) {
@@ -2195,6 +2310,7 @@ struct QJSABIArrayOrError qjs_array_create(struct QJSABIRuntime *rt, size_t leng
 }
 
 size_t qjs_array_get_length(struct QJSABIRuntime *rt, struct QJSABIArray arr) {
+  qjs_enter(rt);
   JSValue lenVal = JS_GetPropertyStr(rt->ctx, get_js_value(arr.pointer), "length");
   uint32_t len = 0;
   JS_ToUint32(rt->ctx, &len, lenVal);
@@ -2207,6 +2323,7 @@ struct QJSABIValueOrError qjs_array_value_get_at_index(
   struct QJSABIArray arr,
   size_t index
 ) {
+  qjs_enter(rt);
   return return_val_or_error(rt, JS_GetPropertyUint32(rt->ctx, get_js_value(arr.pointer), (uint32_t)index));
 }
 
@@ -2216,6 +2333,7 @@ struct QJSABIVoidOrError qjs_array_value_set_at_index(
   size_t index,
   struct QJSABIValue value
 ) {
+  qjs_enter(rt);
   int ret = JS_SetPropertyUint32(rt->ctx, get_js_value(arr.pointer), (uint32_t)index, from_qjs_abi_value(rt, &value));
   struct QJSABIVoidOrError res = { .void_or_error = return_void_or_error(rt, ret) };
   return res;
@@ -2247,6 +2365,7 @@ struct QJSABIArrayBufferOrError qjs_arraybuffer_create_from_external_data(
   void *user_data,
   QJSABIMutableBufferRelease release_cb
 ) {
+  qjs_enter(rt);
   QJSArrayBufferBridge *b = (QJSArrayBufferBridge *)malloc(sizeof(QJSArrayBufferBridge));
   if (!b) {
     if (release_cb) release_cb(user_data);
@@ -2269,6 +2388,7 @@ struct QJSABIUint8PtrOrError qjs_arraybuffer_get_data(
   struct QJSABIRuntime *rt,
   struct QJSABIArrayBuffer ab
 ) {
+  qjs_enter(rt);
   size_t size;
   uint8_t *ptr = JS_GetArrayBuffer(rt->ctx, &size, get_js_value(ab.pointer));
   struct QJSABIUint8PtrOrError res = { .is_error = (ptr == NULL), .data.val = ptr };
@@ -2279,6 +2399,7 @@ struct QJSABISizeTOrError qjs_arraybuffer_get_size(
   struct QJSABIRuntime *rt,
   struct QJSABIArrayBuffer ab
 ) {
+  qjs_enter(rt);
   size_t size = 0;
   uint8_t *ptr = JS_GetArrayBuffer(rt->ctx, &size, get_js_value(ab.pointer));
   struct QJSABISizeTOrError res = { .is_error = (ptr == NULL), .data.val = size };

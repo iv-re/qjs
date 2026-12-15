@@ -66,7 +66,7 @@ sandboxRt.release();
 | `es6Proxy` | `bool` | `true` | Enables ES6 `Proxy` support in global scope |
 | `microtaskQueue` | `bool` | `false` | Manages an explicit microtask queue (for `Promise.then` resolution) |
 | `memoryLimit` | `int` | `0` | Maximum heap memory in bytes allocated by runtime (`0` = unlimited) |
-| `maxStackSize` | `int` | `0` | Maximum system stack size in bytes allocated for execution (`0` = default) |
+| `maxStackSize` | `int` | `0` | Maximum system stack size in bytes allocated for execution (`0` = default, 512 KB) |
 | `gcThreshold` | `int` | `0` | Memory allocation threshold in bytes before automatic GC triggers (`0` = default) |
 
 `JSRuntimeConfig.hardened()` disables `eval` and `Proxy`, and restricts `memoryLimit` to 64 MB and `maxStackSize` to 512 KB.
